@@ -11,6 +11,17 @@ import {
   getOrderAmount,
   getReconciliationRows,
 } from "./portalUtils";
+import { supabase } from "./supabaseClient";
+import {
+  approveInvoice as approveInvoiceApi,
+  approveOrder as approveOrderApi,
+  createInvoice as createInvoiceApi,
+  createOrder as createOrderApi,
+  fetchPortalState,
+  recordPayment as recordPaymentApi,
+  signIn,
+  signUpCustomer,
+} from "./supabaseApi";
 
 const EMPTY_ORDER_ITEM = { name: "Diesel", quantity: 1, unitPrice: 92 };
 const TODAY = new Date().toISOString().slice(0, 10);
@@ -34,6 +45,7 @@ function App() {
   const [modal, setModal] = useState(null);
   const [login, setLogin] = useState({ email: "", password: "" });
   const [authMode, setAuthMode] = useState("signin");
+  const [supabaseReady, setSupabaseReady] = useState(!supabase);
   const [authErrors, setAuthErrors] = useState({});
   const [showPassword, setShowPassword] = useState(false);
   const [showSignupPassword, setShowSignupPassword] = useState(false);
@@ -86,6 +98,35 @@ function App() {
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   }, [state]);
+
+  useEffect(() => {
+    if (!supabase) return undefined;
+
+    let mounted = true;
+    supabase.auth.getSession().then(({ data }) => {
+      if (!mounted) return;
+      if (data.session?.user) {
+        setCurrentUserId(data.session.user.id);
+        refreshSupabaseState();
+      }
+      setSupabaseReady(true);
+    });
+
+    const { data } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!mounted) return;
+      if (session?.user) {
+        setCurrentUserId(session.user.id);
+        refreshSupabaseState();
+      } else {
+        setCurrentUserId("");
+      }
+    });
+
+    return () => {
+      mounted = false;
+      data.subscription.unsubscribe();
+    };
+  }, []);
 
   const currentUser = state.users.find(user => user.id === currentUserId);
   const isPlatformAdmin = currentUser?.role === "platform_admin";
@@ -184,9 +225,27 @@ function App() {
     window.setTimeout(() => setFeedback(""), 2800);
   }
 
-  function handleLogin(event) {
+  async function refreshSupabaseState() {
+    if (!supabase) return;
+    const portalState = await fetchPortalState(supabase);
+    setState(portalState);
+  }
+
+  async function handleLogin(event) {
     event.preventDefault();
     setAuthErrors({});
+    if (supabase) {
+      try {
+        const user = await signIn(supabase, login.email.trim(), login.password);
+        await refreshSupabaseState();
+        setCurrentUserId(user.id);
+        setActivePage("Dashboard");
+      } catch {
+        setAuthErrors({ credentials: "Email or password is incorrect. Please try again." });
+      }
+      return;
+    }
+
     const user = state.users.find(
       item => item.email.toLowerCase() === login.email.trim().toLowerCase()
         && item.password === login.password
@@ -200,7 +259,7 @@ function App() {
     setActivePage("Dashboard");
   }
 
-  function handleSignup(event) {
+  async function handleSignup(event) {
     event.preventDefault();
     setAuthErrors({});
     const email = signup.email.trim().toLowerCase();
@@ -237,6 +296,28 @@ function App() {
     }
     if (Object.keys(errors).length) {
       setAuthErrors(errors);
+      return;
+    }
+
+    if (supabase) {
+      try {
+        const user = await signUpCustomer(supabase, signup);
+        await refreshSupabaseState();
+        setCurrentUserId(user.id);
+        setActivePage("Dashboard");
+        setSignup({
+          organizationName: "",
+          organizationCode: "",
+          adminName: "",
+          email: "",
+          phone: "",
+          password: "",
+          confirmPassword: "",
+        });
+        showFeedback("Your workspace has been created.");
+      } catch (error) {
+        setAuthErrors({ email: error.message || "Unable to create this account." });
+      }
       return;
     }
 
@@ -292,7 +373,8 @@ function App() {
     showFeedback("Your workspace has been created.");
   }
 
-  function handleLogout() {
+  async function handleLogout() {
+    if (supabase) await supabase.auth.signOut();
     sessionStorage.removeItem("fuelon-user");
     setCurrentUserId("");
     setLogin({ email: "", password: "" });
@@ -411,7 +493,7 @@ function App() {
     );
   }
 
-  function createOrder(event) {
+  async function createOrder(event) {
     event.preventDefault();
     const orgId = isPlatformAdmin ? orderForm.orgId : currentUser.orgId;
     if (!orgId || !can(currentUser, "canPlaceOrders")) return;
@@ -433,7 +515,12 @@ function App() {
       approvedBy: null,
       approvedAt: null,
     };
-    setState(previous => ({ ...previous, orders: [order, ...previous.orders] }));
+    if (supabase) {
+      await createOrderApi(supabase, orgId, items);
+      await refreshSupabaseState();
+    } else {
+      setState(previous => ({ ...previous, orders: [order, ...previous.orders] }));
+    }
     audit("Order placed", `${order.id} for ${formatCurrency(amount)} was placed.`, orgId);
     const org = state.organizations.find(item => item.id === orgId);
     notify(
@@ -447,22 +534,27 @@ function App() {
     showFeedback("Order placed and WhatsApp notification logged.");
   }
 
-  function approveOrder(orderId) {
+  async function approveOrder(orderId) {
     const order = state.orders.find(item => item.id === orderId);
     if (!order || !can(currentUser, "canApproveOrders")) return;
-    setState(previous => ({
-      ...previous,
-      orders: previous.orders.map(item =>
-        item.id === orderId
-          ? {
-            ...item,
-            status: "Approved",
-            approvedBy: currentUser.id,
-            approvedAt: new Date().toISOString(),
-          }
-          : item
-      ),
-    }));
+    if (supabase) {
+      await approveOrderApi(supabase, orderId);
+      await refreshSupabaseState();
+    } else {
+      setState(previous => ({
+        ...previous,
+        orders: previous.orders.map(item =>
+          item.id === orderId
+            ? {
+              ...item,
+              status: "Approved",
+              approvedBy: currentUser.id,
+              approvedAt: new Date().toISOString(),
+            }
+            : item
+        ),
+      }));
+    }
     audit("Order approved", `${order.id} was approved.`, order.orgId);
     const org = state.organizations.find(item => item.id === order.orgId);
     notify(
@@ -474,7 +566,7 @@ function App() {
     showFeedback("Order approved.");
   }
 
-  function createInvoice(orderId) {
+  async function createInvoice(orderId) {
     const order = state.orders.find(item => item.id === orderId);
     if (!order || order.status !== "Approved" || !can(currentUser, "canCreateInvoices")) return;
     const invoice = {
@@ -488,31 +580,41 @@ function App() {
       amount: order.amount,
       status: "Draft",
     };
-    setState(previous => ({
-      ...previous,
-      invoices: [invoice, ...previous.invoices],
-      orders: previous.orders.map(item =>
-        item.id === order.id ? { ...item, status: "Invoiced" } : item
-      ),
-    }));
+    if (supabase) {
+      await createInvoiceApi(supabase, orderId);
+      await refreshSupabaseState();
+    } else {
+      setState(previous => ({
+        ...previous,
+        invoices: [invoice, ...previous.invoices],
+        orders: previous.orders.map(item =>
+          item.id === order.id ? { ...item, status: "Invoiced" } : item
+        ),
+      }));
+    }
     audit("Invoice created", `${invoice.id} was created from ${order.id}.`, order.orgId);
     showFeedback("Invoice created as Draft.");
   }
 
-  function approveInvoice(invoiceId) {
+  async function approveInvoice(invoiceId) {
     const invoice = state.invoices.find(item => item.id === invoiceId);
     if (!invoice || !can(currentUser, "canApproveInvoices")) return;
-    setState(previous => ({
-      ...previous,
-      invoices: previous.invoices.map(item =>
-        item.id === invoiceId ? { ...item, status: "Approved" } : item
-      ),
-    }));
+    if (supabase) {
+      await approveInvoiceApi(supabase, invoiceId);
+      await refreshSupabaseState();
+    } else {
+      setState(previous => ({
+        ...previous,
+        invoices: previous.invoices.map(item =>
+          item.id === invoiceId ? { ...item, status: "Approved" } : item
+        ),
+      }));
+    }
     audit("Invoice approved", `${invoice.id} was approved.`, invoice.orgId);
     showFeedback("Invoice approved.");
   }
 
-  function recordPayment(event) {
+  async function recordPayment(event) {
     event.preventDefault();
     const invoice = state.invoices.find(item => item.id === paymentForm.invoiceId);
     if (!invoice || invoice.status !== "Approved" || !can(currentUser, "canRecordPayments")) return;
@@ -537,10 +639,15 @@ function App() {
       recordedByName: currentUser.name,
       recordedAt: new Date().toISOString(),
     };
-    setState(previous => ({
-      ...previous,
-      payments: [payment, ...previous.payments],
-    }));
+    if (supabase) {
+      await recordPaymentApi(supabase, payment);
+      await refreshSupabaseState();
+    } else {
+      setState(previous => ({
+        ...previous,
+        payments: [payment, ...previous.payments],
+      }));
+    }
     audit("Payment recorded", `${payment.id} for ${formatCurrency(amount)} was recorded.`, invoice.orgId);
     const org = state.organizations.find(item => item.id === invoice.orgId);
     notify(
@@ -583,6 +690,17 @@ function App() {
     localStorage.removeItem(STORAGE_KEY);
     setState(INITIAL_STATE);
     showFeedback("Demo data restored.");
+  }
+
+  if (!supabaseReady) {
+    return (
+      <div className="login-shell">
+        <div className="login-card">
+          <p className="eyebrow">FUELON WORKSPACE</p>
+          <h1>Loading secure workspace…</h1>
+        </div>
+      </div>
+    );
   }
 
   if (!currentUser) {
